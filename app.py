@@ -78,6 +78,27 @@ model = AutoModelForSeq2SeqLM.from_pretrained(
 model.eval()
 
 # ---------------------------------------------------------------------------
+# Monkey-patch: fix IndicTrans2 decoder past_key_values bug
+# The cached modeling_indictrans.py (line 1361) does:
+#     past_key_values[0][0].shape[2] if past_key_values is not None else 0
+# but during beam search, past_key_values can be a tuple of Nones like
+# (None, None, ...), which passes the "is not None" check but crashes on
+# past_key_values[0][0].shape. This patch sanitizes the input.
+# ---------------------------------------------------------------------------
+_original_decoder_forward = model.model.decoder.forward
+
+
+def _patched_decoder_forward(*args, **kwargs):
+    pkv = kwargs.get("past_key_values", None)
+    if pkv is not None and any(layer_pkv is None for layer_pkv in pkv):
+        kwargs["past_key_values"] = None
+    return _original_decoder_forward(*args, **kwargs)
+
+
+model.model.decoder.forward = _patched_decoder_forward
+logger.info("Applied decoder monkey-patch for past_key_values bug.")
+
+# ---------------------------------------------------------------------------
 # Lightweight preprocessing (replaces IndicTransToolkit)
 # ---------------------------------------------------------------------------
 
@@ -180,6 +201,7 @@ def translate_single(
         with torch.inference_mode():
             outputs = model.generate(
                 **inputs,
+                use_cache=False,
                 num_beams=num_beams,
                 num_return_sequences=1,
                 max_length=max_length,
@@ -269,7 +291,7 @@ def translate_batch(req: BatchTranslateRequest):
     ).to(DEVICE)
 
     with torch.inference_mode():
-        outputs = model.generate(**inputs, num_beams=5, num_return_sequences=1, max_length=256)
+        outputs = model.generate(**inputs, use_cache=False, num_beams=5, num_return_sequences=1, max_length=256)
 
     translations = tokenizer.batch_decode(
         outputs, skip_special_tokens=True, clean_up_tokenization_spaces=True
