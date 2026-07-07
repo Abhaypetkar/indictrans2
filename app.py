@@ -88,17 +88,19 @@ _ZERO_WIDTH_CHARS = re.compile(
 )
 
 
-def preprocess_text(text: str) -> str:
+def preprocess_text(text: str, src_lang: str, tgt_lang: str) -> str:
     """
     Minimal preprocessing for IndicTrans2 input.
     - Unicode NFC normalization (canonical decomposition + composition)
     - Strip zero-width / invisible characters
     - Collapse multiple spaces, strip leading/trailing whitespace
+    - Prepend language tags: the IndicTrans2 tokenizer expects input
+      in the format "<src_lang> <tgt_lang> text"
     """
     text = unicodedata.normalize("NFC", text)
     text = _ZERO_WIDTH_CHARS.sub("", text)
     text = re.sub(r"\s+", " ", text).strip()
-    return text
+    return f"{src_lang} {tgt_lang} {text}"
 
 
 def postprocess_text(text: str) -> str:
@@ -162,14 +164,11 @@ def translate_single(
     start = time.perf_counter()
     thread_name = threading.current_thread().name
 
-    # Preprocess (runs outside the lock — thread-safe)
-    cleaned = preprocess_text(text)
+    # Preprocess — prepend language tags (thread-safe, no shared state)
+    cleaned = preprocess_text(text, src_lang, tgt_lang)
 
-    # Tokenizer + model inference (locked — tokenizer.src_lang is a shared
-    # attribute, so setting it + tokenizing + generating must be atomic)
+    # Tokenizer + model inference (locked — PyTorch generate is not thread-safe)
     with model_lock:
-        tokenizer.src_lang = src_lang
-        tokenizer.tgt_lang = tgt_lang
         inputs = tokenizer(
             cleaned,
             padding="longest",
@@ -186,10 +185,10 @@ def translate_single(
                 max_length=max_length,
             )
 
-        with tokenizer.as_target_tokenizer():
-            translations = tokenizer.batch_decode(
-                outputs, skip_special_tokens=True, clean_up_tokenization_spaces=True
-            )
+    # Decode
+    translations = tokenizer.batch_decode(
+        outputs, skip_special_tokens=True, clean_up_tokenization_spaces=True
+    )
 
     # Postprocess
     translations = [postprocess_text(t) for t in translations]
@@ -258,11 +257,9 @@ def translate_batch(req: BatchTranslateRequest):
 
     start = time.perf_counter()
 
-    # Preprocess all at once
-    cleaned = [preprocess_text(s) for s in req.sentences]
+    # Preprocess all at once — prepend language tags
+    cleaned = [preprocess_text(s, req.src_lang, req.tgt_lang) for s in req.sentences]
 
-    tokenizer.src_lang = req.src_lang
-    tokenizer.tgt_lang = req.tgt_lang
     inputs = tokenizer(
         cleaned,
         padding="longest",
@@ -274,10 +271,9 @@ def translate_batch(req: BatchTranslateRequest):
     with torch.inference_mode():
         outputs = model.generate(**inputs, num_beams=5, num_return_sequences=1, max_length=256)
 
-    with tokenizer.as_target_tokenizer():
-        translations = tokenizer.batch_decode(
-            outputs, skip_special_tokens=True, clean_up_tokenization_spaces=True
-        )
+    translations = tokenizer.batch_decode(
+        outputs, skip_special_tokens=True, clean_up_tokenization_spaces=True
+    )
 
     translations = [postprocess_text(t) for t in translations]
     elapsed = time.perf_counter() - start
