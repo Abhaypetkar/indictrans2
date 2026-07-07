@@ -164,18 +164,20 @@ def translate_single(
 
     # Preprocess (runs outside the lock — thread-safe)
     cleaned = preprocess_text(text)
-    inputs = tokenizer(
-        cleaned,
-        src_lang=src_lang,
-        tgt_lang=tgt_lang,
-        padding="longest",
-        truncation=True,
-        max_length=max_length,
-        return_tensors="pt",
-    ).to(DEVICE)
 
-    # Model inference (locked — PyTorch generate is not thread-safe)
+    # Tokenizer + model inference (locked — tokenizer.src_lang is a shared
+    # attribute, so setting it + tokenizing + generating must be atomic)
     with model_lock:
+        tokenizer.src_lang = src_lang
+        tokenizer.tgt_lang = tgt_lang
+        inputs = tokenizer(
+            cleaned,
+            padding="longest",
+            truncation=True,
+            max_length=max_length,
+            return_tensors="pt",
+        ).to(DEVICE)
+
         with torch.inference_mode():
             outputs = model.generate(
                 **inputs,
@@ -184,11 +186,10 @@ def translate_single(
                 max_length=max_length,
             )
 
-    # Decode (runs outside the lock)
-    with tokenizer.as_target_tokenizer():
-        translations = tokenizer.batch_decode(
-            outputs, skip_special_tokens=True, clean_up_tokenization_spaces=True
-        )
+        with tokenizer.as_target_tokenizer():
+            translations = tokenizer.batch_decode(
+                outputs, skip_special_tokens=True, clean_up_tokenization_spaces=True
+            )
 
     # Postprocess
     translations = [postprocess_text(t) for t in translations]
@@ -259,10 +260,11 @@ def translate_batch(req: BatchTranslateRequest):
 
     # Preprocess all at once
     cleaned = [preprocess_text(s) for s in req.sentences]
+
+    tokenizer.src_lang = req.src_lang
+    tokenizer.tgt_lang = req.tgt_lang
     inputs = tokenizer(
         cleaned,
-        src_lang=req.src_lang,
-        tgt_lang=req.tgt_lang,
         padding="longest",
         truncation=True,
         max_length=256,
