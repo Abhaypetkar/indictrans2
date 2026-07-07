@@ -35,9 +35,8 @@ source venv/bin/activate
 echo "[4/6] Installing Python dependencies..."
 pip install --upgrade pip
 pip install torch --index-url https://download.pytorch.org/whl/cpu
-pip install transformers sentencepiece sacremoses pandas accelerate
+pip install transformers sentencepiece accelerate
 pip install fastapi "uvicorn[standard]"
-pip install git+https://github.com/VarunGumma/IndicTransToolkit.git
 
 # ---- 5. HuggingFace login (for gated model) ----
 echo "[5/6] Setting up HuggingFace authentication..."

@@ -11,11 +11,13 @@ import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List, Optional
 
+import re
+import unicodedata
+
 import torch
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
-from IndicTransToolkit.processor import IndicProcessor
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -75,7 +77,43 @@ model = AutoModelForSeq2SeqLM.from_pretrained(
 ).to(DEVICE)
 model.eval()
 
-ip = IndicProcessor(inference=True)
+# ---------------------------------------------------------------------------
+# Lightweight preprocessing (replaces IndicTransToolkit)
+# ---------------------------------------------------------------------------
+
+# Zero-width and invisible Unicode characters to strip
+_ZERO_WIDTH_CHARS = re.compile(
+    "[\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e"
+    "\u2060\u2061\u2062\u2063\u2064\u2066\u2067\u2068\u2069\ufeff]"
+)
+
+
+def preprocess_text(text: str) -> str:
+    """
+    Minimal preprocessing for IndicTrans2 input.
+    - Unicode NFC normalization (canonical decomposition + composition)
+    - Strip zero-width / invisible characters
+    - Collapse multiple spaces, strip leading/trailing whitespace
+    """
+    text = unicodedata.normalize("NFC", text)
+    text = _ZERO_WIDTH_CHARS.sub("", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+
+
+def postprocess_text(text: str) -> str:
+    """
+    Minimal postprocessing for IndicTrans2 output.
+    - Strip extra whitespace
+    - Remove spaces before punctuation (Devanagari danda, purna viram, etc.)
+    """
+    text = text.strip()
+    # Remove space before common Indic punctuation
+    text = re.sub(r"\s+([।॥,;:!?\.\)\]\}])", r"\1", text)
+    # Collapse multiple spaces
+    text = re.sub(r"\s+", " ", text)
+    return text
+
 
 # Lock for thread-safe model inference (PyTorch generate() is not thread-safe)
 model_lock = threading.Lock()
@@ -125,9 +163,11 @@ def translate_single(
     thread_name = threading.current_thread().name
 
     # Preprocess (runs outside the lock — thread-safe)
-    batch = ip.preprocess_batch([text], src_lang=src_lang, tgt_lang=tgt_lang)
+    cleaned = preprocess_text(text)
     inputs = tokenizer(
-        batch,
+        cleaned,
+        src_lang=src_lang,
+        tgt_lang=tgt_lang,
         padding="longest",
         truncation=True,
         max_length=max_length,
@@ -151,7 +191,7 @@ def translate_single(
         )
 
     # Postprocess
-    translations = ip.postprocess_batch(translations, lang=tgt_lang)
+    translations = [postprocess_text(t) for t in translations]
 
     elapsed = time.perf_counter() - start
     logger.info(f"[{thread_name}] Translated in {elapsed:.2f}s: {text[:50]}...")
@@ -218,9 +258,11 @@ def translate_batch(req: BatchTranslateRequest):
     start = time.perf_counter()
 
     # Preprocess all at once
-    batch = ip.preprocess_batch(req.sentences, src_lang=req.src_lang, tgt_lang=req.tgt_lang)
+    cleaned = [preprocess_text(s) for s in req.sentences]
     inputs = tokenizer(
-        batch,
+        cleaned,
+        src_lang=req.src_lang,
+        tgt_lang=req.tgt_lang,
         padding="longest",
         truncation=True,
         max_length=256,
@@ -235,7 +277,7 @@ def translate_batch(req: BatchTranslateRequest):
             outputs, skip_special_tokens=True, clean_up_tokenization_spaces=True
         )
 
-    translations = ip.postprocess_batch(translations, lang=req.tgt_lang)
+    translations = [postprocess_text(t) for t in translations]
     elapsed = time.perf_counter() - start
 
     results = []
