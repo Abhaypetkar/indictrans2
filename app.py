@@ -201,7 +201,6 @@ def translate_single(
         with torch.inference_mode():
             outputs = model.generate(
                 **inputs,
-                use_cache=False,
                 num_beams=num_beams,
                 num_return_sequences=1,
                 max_length=max_length,
@@ -291,7 +290,7 @@ def translate_batch(req: BatchTranslateRequest):
     ).to(DEVICE)
 
     with torch.inference_mode():
-        outputs = model.generate(**inputs, use_cache=False, num_beams=5, num_return_sequences=1, max_length=256)
+        outputs = model.generate(**inputs, num_beams=5, num_return_sequences=1, max_length=256)
 
     translations = tokenizer.batch_decode(
         outputs, skip_special_tokens=True, clean_up_tokenization_spaces=True
