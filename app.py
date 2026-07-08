@@ -81,17 +81,45 @@ model.eval()
 # Monkey-patch: fix IndicTrans2 decoder past_key_values bug
 # The cached modeling_indictrans.py (line 1361) does:
 #     past_key_values[0][0].shape[2] if past_key_values is not None else 0
-# but during beam search, past_key_values can be a tuple of Nones like
-# (None, None, ...), which passes the "is not None" check but crashes on
-# past_key_values[0][0].shape. This patch sanitizes the input.
+# but during beam search, past_key_values can be a nested tuple like
+# ((None, None), (None, None), ...) which passes "is not None" but crashes
+# on past_key_values[0][0].shape. This patch sanitizes the input.
 # ---------------------------------------------------------------------------
+import inspect
+
 _original_decoder_forward = model.model.decoder.forward
+
+# Find the positional index of past_key_values in the decoder's signature
+# so we can intercept it whether passed as arg or kwarg
+_decoder_params = list(inspect.signature(_original_decoder_forward).parameters.keys())
+_pkv_idx = _decoder_params.index("past_key_values") if "past_key_values" in _decoder_params else None
+
+
+def _has_invalid_cache(pkv):
+    """Check if past_key_values contains None at any nesting level."""
+    if pkv is None:
+        return False
+    try:
+        first_layer = pkv[0]
+        if first_layer is None:
+            return True
+        # Nested structure: ((key_tensor, value_tensor), ...)
+        if hasattr(first_layer, "__getitem__") and first_layer[0] is None:
+            return True
+    except (IndexError, TypeError):
+        return True
+    return False
 
 
 def _patched_decoder_forward(*args, **kwargs):
-    pkv = kwargs.get("past_key_values", None)
-    if pkv is not None and any(layer_pkv is None for layer_pkv in pkv):
+    # Check kwargs first
+    if "past_key_values" in kwargs and _has_invalid_cache(kwargs["past_key_values"]):
         kwargs["past_key_values"] = None
+    # Check positional args
+    elif _pkv_idx is not None and _pkv_idx < len(args) and _has_invalid_cache(args[_pkv_idx]):
+        args = list(args)
+        args[_pkv_idx] = None
+        args = tuple(args)
     return _original_decoder_forward(*args, **kwargs)
 
 
